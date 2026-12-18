@@ -1,0 +1,628 @@
+diff --git a/src/add-ons/kernel/bus_managers/ps2/ps2_common.cpp b/src/add-ons/kernel/bus_managers/ps2/ps2_common.cpp
+index 7b9dd02..32ac369 100644
+--- a/src/add-ons/kernel/bus_managers/ps2/ps2_common.cpp
++++ b/src/add-ons/kernel/bus_managers/ps2/ps2_common.cpp
+@@ -1,22 +1,27 @@
+ /*
+  * Copyright 2004-2009 Haiku, Inc.
+  * Distributed under the terms of the MIT License.
+  *
+  * Authors (in chronological order):
+  *		Stefano Ceccherini (burton666@libero.it)
+  *		Axel Dörfler, axeld@pinc-software.de
+  *      Marcus Overhagen <marcus@overhagen.de>
++ *
++ * File: ps2_common.cpp
++ * Purpose: Controller I/O, serialized interrupt reception and command polling.
++ * Device-specific input decoding belongs to the keyboard and mouse drivers.
+  */
+ 
+ /*! PS/2 bus manager */
+ 
+ 
+ #include <string.h>
++#include <util/AutoLock.h>
+ 
+ #include "ps2_common.h"
+ #include "ps2_service.h"
+ #include "ps2_dev.h"
+ 
+ 
+ //#define TRACE_PS2_COMMON
+ #ifdef TRACE_PS2_COMMON
+@@ -27,18 +32,30 @@
+ #	define TRACE_ONLY __attribute__((unused))
+ #endif
+ 
+ 
+ isa_module_info *gIsa = NULL;
+ bool gActiveMultiplexingEnabled = false;
+ bool gSetupComplete = false;
+ mutex gControllerLock;
++spinlock gPS2Lock = B_SPINLOCK_INITIALIZER;
++
++static bool sIgnoreInterrupts = false;
++
+ 
+-static int32 sIgnoreInterrupts = 0;
++static void
++ps2_ignore_interrupts(bool ignore)
++{
++	// The caller owns gControllerLock. Taking the receive lock also waits for
++	// a handler which passed the old ignore flag on another CPU to finish.
++	// Release the spinlock before controller waits, which may sleep.
++	InterruptsSpinLocker locker(gPS2Lock);
++	sIgnoreInterrupts = ignore;
++}
+ 
+ 
+ uint8
+ ps2_read_ctrl(void)
+ {
+ 	return gIsa->read_io_8(PS2_PORT_CTRL);
+ }
+ 
+@@ -98,30 +115,30 @@ ps2_wait_write(void)
+ 
+ 
+ void
+ ps2_flush(void)
+ {
+ 	int i;
+ 
+ 	mutex_lock(&gControllerLock);
+-	atomic_add(&sIgnoreInterrupts, 1);
++	ps2_ignore_interrupts(true);
+ 
+ 	for (i = 0; i < 64; i++) {
+ 		uint8 ctrl;
+ 		uint8 data TRACE_ONLY;
+ 		ctrl = ps2_read_ctrl();
+ 		if (!(ctrl & PS2_STATUS_OUTPUT_BUFFER_FULL))
+ 			break;
+ 		data = ps2_read_data();
+ 		TRACE("ps2: ps2_flush: ctrl 0x%02x, data 0x%02x (%s)\n", ctrl, data, (ctrl & PS2_STATUS_AUX_DATA) ? "aux" : "keyb");
+ 		snooze(100);
+ 	}
+ 
+-	atomic_add(&sIgnoreInterrupts, -1);
++	ps2_ignore_interrupts(false);
+ 	mutex_unlock(&gControllerLock);
+ }
+ 
+ 
+ static status_t
+ ps2_selftest()
+ {
+ 	status_t res;
+@@ -210,17 +227,17 @@ ps2_setup_active_multiplexing(bool *enabled)
+ 	INFO("ps2: active multiplexing v%d.%d detected\n", (in >> 4), in & 0xf);
+ 
+ 	// Additional check to make sure multiplexing is actually working:
+ 	// Send a byte using the local loopback feature. When the byteis read back, it should have the
+ 	// system/error bit set to 0 if active multiplexing is enabled and working.
+ 	// The flow is similar to a ps2_command, but we need to check this specific bit in the middle
+ 	// of the operation (before reading the data byte).
+ 	mutex_lock(&gControllerLock);
+-	atomic_add(&sIgnoreInterrupts, 1);
++	ps2_ignore_interrupts(true);
+ 
+ 	res = ps2_wait_write();
+ 	if (res != B_OK) {
+ 		INFO("ps2: active multiplexing command write check fail: %s\n", strerror(res));
+ 		goto no_support_unlock;
+ 	}
+ 	ps2_write_ctrl(PS2_CTRL_AUX_LOOPBACK);
+ 
+@@ -247,23 +264,23 @@ ps2_setup_active_multiplexing(bool *enabled)
+ 		goto no_support_unlock;
+ 	}
+ 
+ 	if ((res & 0x25) == 0x25) {
+ 		INFO("ps2: active multiplexing error bit is stuck\n");
+ 		goto no_support_unlock;
+ 	}
+ 
+-	atomic_add(&sIgnoreInterrupts, -1);
++	ps2_ignore_interrupts(false);
+ 	mutex_unlock(&gControllerLock);
+ 	*enabled = true;
+ 	goto done;
+ 
+ no_support_unlock:
+-	atomic_add(&sIgnoreInterrupts, -1);
++	ps2_ignore_interrupts(false);
+ 	mutex_unlock(&gControllerLock);
+ no_support:
+ 	TRACE("ps2: active multiplexing not supported\n");
+ 	*enabled = false;
+ 
+ done:
+ 	// Some controllers get upset by the d3 command and will continue data
+ 	// loopback, thus we need to send a harmless command (enable keyboard
+@@ -287,17 +304,17 @@ fail:
+ 
+ status_t
+ ps2_command(uint8 cmd, const uint8 *out, int outCount, uint8 *in, int inCount)
+ {
+ 	status_t res;
+ 	int i;
+ 
+ 	mutex_lock(&gControllerLock);
+-	atomic_add(&sIgnoreInterrupts, 1);
++	ps2_ignore_interrupts(true);
+ 
+ #ifdef TRACE_PS2_COMMON
+ 	TRACE("ps2: ps2_command cmd 0x%02x, out %d, in %d\n", cmd, outCount, inCount);
+ 	for (i = 0; i < outCount; i++)
+ 		TRACE("ps2: ps2_command out 0x%02x\n", out[i]);
+ #endif
+ 
+ 	res = ps2_wait_write();
+@@ -321,47 +338,57 @@ ps2_command(uint8 cmd, const uint8 *out, int outCount, uint8 *in, int inCount)
+ 	}
+ 
+ #ifdef TRACE_PS2_COMMON
+ 	for (i = 0; i < inCount; i++)
+ 		TRACE("ps2: ps2_command in 0x%02x\n", in[i]);
+ 	TRACE("ps2: ps2_command result 0x%08" B_PRIx32 "\n", res);
+ #endif
+ 
+-	atomic_add(&sIgnoreInterrupts, -1);
++	ps2_ignore_interrupts(false);
+ 	mutex_unlock(&gControllerLock);
+ 
+ 	return res;
+ }
+ 
+ 
+ //	#pragma mark -
+ 
+ 
+ static int32
+-ps2_interrupt(void* cookie)
++ps2_receive_byte(bool keyboardOnly)
+ {
++	// IRQ1, IRQ12 and timer callbacks share both the status/data read and
++	// dispatch. Device history and packet producers must not overlap.
++	InterruptsSpinLocker locker(gPS2Lock);
+ 	uint8 ctrl;
+ 	uint8 data;
+ 	bool error;
+ 	ps2_dev *dev;
+ 
+ 	ctrl = ps2_read_ctrl();
+ 	if (!(ctrl & PS2_STATUS_OUTPUT_BUFFER_FULL)) {
+ 		TRACE("ps2: ps2_interrupt unhandled, OBF bit unset, ctrl 0x%02x (%s)\n",
+ 				ctrl, (ctrl & PS2_STATUS_AUX_DATA) ? "aux" : "keyb");
+ 		return B_UNHANDLED_INTERRUPT;
+ 	}
+ 
+-	if (atomic_get(&sIgnoreInterrupts)) {
++	if (sIgnoreInterrupts) {
+ 		TRACE("ps2: ps2_interrupt ignoring, ctrl 0x%02x (%s)\n", ctrl,
+ 			(ctrl & PS2_STATUS_AUX_DATA) ? "aux" : "keyb");
+ 		return B_HANDLED_INTERRUPT;
+ 	}
+ 
++	if (keyboardOnly) {
++		ps2_dev* keyboard = &ps2_device[PS2_DEVICE_KEYB];
++		if ((ctrl & PS2_STATUS_AUX_DATA) != 0 || !keyboard->active
++			|| !(atomic_get(&keyboard->flags) & PS2_FLAG_ENABLED))
++			return B_UNHANDLED_INTERRUPT;
++	}
++
+ 	data = ps2_read_data();
+ 
+ 	if ((ctrl & PS2_STATUS_AUX_DATA) != 0) {
+ 		uint8 idx;
+ 		if (gActiveMultiplexingEnabled) {
+ 			idx = ctrl >> 6;
+ 			error = (ctrl & 0x04) != 0;
+ 			TRACE("ps2: ps2_interrupt ctrl 0x%02x, data 0x%02x (mouse %d)\n",
+@@ -385,29 +412,50 @@ ps2_interrupt(void* cookie)
+ 	dev->history[0].time = system_time();
+ 	dev->history[0].data = data;
+ 	dev->history[0].error = error;
+ 
+ 	return ps2_dev_handle_int(dev);
+ }
+ 
+ 
++static int32
++ps2_interrupt(void* cookie)
++{
++	return ps2_receive_byte(false);
++}
++
++
++int32
++ps2_command_timer(timer*)
++{
++	// Haiku invokes timer hooks from timer_interrupt(). Dispatching here
++	// preserves the interrupt context required by device and hotplug handlers,
++	// including their B_INVOKE_SCHEDULER return value. One byte per tick bounds
++	// interrupt work even if a faulty controller never clears OBF. Unrelated
++	// keyboard and AUX bytes use exactly the same path as a hardware IRQ.
++	return ps2_receive_byte(false);
++}
++
++
+ //	#pragma mark - driver interface
+ 
+ 
+ status_t
+ ps2_init(void)
+ {
+ 	status_t status;
++	module_info* module;
+ 
+ 	TRACE("ps2: init\n");
+ 
+-	status = get_module(B_ISA_MODULE_NAME, (module_info **)&gIsa);
++	status = get_module(B_ISA_MODULE_NAME, &module);
+ 	if (status < B_OK)
+ 		return status;
++	gIsa = reinterpret_cast<isa_module_info*>(module);
+ 
+ 	mutex_init(&gControllerLock, "ps/2 keyb ctrl");
+ 
+ 	ps2_flush();
+ 
+ 	status = ps2_dev_init();
+ 	if (status < B_OK)
+ 		goto err1;
+@@ -501,8 +549,10 @@ ps2_uninit(void)
+ 	TRACE("ps2: uninit\n");
+ 	remove_io_interrupt_handler(INT_PS2_MOUSE,    &ps2_interrupt, NULL);
+ 	remove_io_interrupt_handler(INT_PS2_KEYBOARD, &ps2_interrupt, NULL);
+ 	ps2_service_exit();
+ 	ps2_dev_exit();
+ 	mutex_destroy(&gControllerLock);
+ 	put_module(B_ISA_MODULE_NAME);
+ }
++
++/* end of ps2_common.cpp */
+diff --git a/src/add-ons/kernel/bus_managers/ps2/ps2_common.h b/src/add-ons/kernel/bus_managers/ps2/ps2_common.h
+index d82a4ef..6558188 100644
+--- a/src/add-ons/kernel/bus_managers/ps2/ps2_common.h
++++ b/src/add-ons/kernel/bus_managers/ps2/ps2_common.h
+@@ -4,16 +4,20 @@
+  *
+  * PS/2 bus manager
+  *
+  * Authors (in chronological order):
+  *		Elad Lahav (elad@eldarshany.com)
+  *		Stefano Ceccherini (burton666@libero.it)
+  *		Axel Dörfler, axeld@pinc-software.de
+  *      Marcus Overhagen <marcus@overhagen.de>
++ *
++ * File: ps2_common.h
++ * Purpose: Shared controller interfaces and receive-lock ownership.
++ * Device-specific input decoding belongs to the keyboard and mouse drivers.
+  */
+ #ifndef __PS2_COMMON_H
+ #define __PS2_COMMON_H
+ 
+ 
+ #include <ISA.h>
+ #include <Drivers.h>
+ #include <KernelExport.h>
+@@ -48,16 +52,19 @@
+ extern isa_module_info *gIsa;
+ 
+ extern device_hooks gKeyboardDeviceHooks;
+ extern device_hooks gPointingDeviceHooks;
+ 
+ extern bool gActiveMultiplexingEnabled;
+ extern bool gSetupComplete;
+ extern mutex gControllerLock;
++// Serializes IRQs, polling timers and command state. Disable local interrupts
++// before taking this lock. Never sleep or acquire gControllerLock while held.
++extern spinlock gPS2Lock;
+ 
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+ // prototypes from common.c
+ status_t		ps2_init(void);
+@@ -66,21 +73,24 @@ void			ps2_uninit(void);
+ uint8			ps2_read_ctrl(void);
+ uint8			ps2_read_data(void);
+ void			ps2_write_ctrl(uint8 ctrl);
+ void			ps2_write_data(uint8 data);
+ status_t		ps2_wait_read(void);
+ status_t		ps2_wait_write(void);
+ 
+ void			ps2_flush(void);
++int32			ps2_command_timer(timer*);
+ 
+-extern status_t ps2_command(uint8 cmd, const uint8 *out, int out_count,
+-	uint8 *in, int in_count);
++extern status_t ps2_command(uint8 cmd, const uint8 *out, int outCount,
++	uint8 *in, int inCount);
+ 
+ // prototypes from keyboard.c & mouse.c
+ extern status_t probe_keyboard(void);
+ 
+ #ifdef __cplusplus
+ }
+ #endif
+ 
+ 
+ #endif /* __PS2_COMMON_H */
++
++/* end of ps2_common.h */
+diff --git a/src/add-ons/kernel/bus_managers/ps2/ps2_dev.cpp b/src/add-ons/kernel/bus_managers/ps2/ps2_dev.cpp
+index 1efe966..efa74d4 100644
+--- a/src/add-ons/kernel/bus_managers/ps2/ps2_dev.cpp
++++ b/src/add-ons/kernel/bus_managers/ps2/ps2_dev.cpp
+@@ -1,15 +1,19 @@
+ /*
+  * Copyright 2005-2014 Haiku, Inc. All rights reserved.
+  * Distributed under the terms of the MIT License.
+  *
+  * Authors (in chronological order):
+  *		Marcus Overhagen (marcus@overhagen.de)
+  *		Clemens Zeidler (haiku@clemens-zeidler.de)
++ *
++ * File: ps2_dev.cpp
++ * Purpose: Command replies, device publication and bounded device transactions.
++ * Device-specific input decoding belongs to the keyboard and mouse drivers.
+  */
+ 
+ 
+ /*!	PS/2 bus manager */
+ 
+ #include "ps2_dev.h"
+ #include "ps2_service.h"
+ 
+@@ -367,134 +371,146 @@ pass_to_handler:
+ 		TRACE("ps2: %s not enabled, data 0x%02x dropped\n", dev->name, data);
+ 		return B_HANDLED_INTERRUPT;
+ 	}
+ 
+ 	return dev->handle_int(dev);
+ }
+ 
+ 
++static status_t
++ps2_dev_wait_write(bigtime_t deadline)
++{
++	// Keep the controller's existing half-second limit as well as the command
++	// deadline. Neither a busy controller nor incoming input extends the wait.
++	const bigtime_t start = system_time();
++	while (system_time() < deadline
++		&& system_time() - start < PS2_CTRL_WAIT_TIMEOUT) {
++		if (!(ps2_read_ctrl() & PS2_STATUS_INPUT_BUFFER_FULL))
++			return B_OK;
++		snooze(50);
++	}
++	return B_TIMED_OUT;
++}
++
++
+ status_t
+ standard_command_timeout(ps2_dev* dev, uint8 cmd, const uint8* out,
+ 	int out_count, uint8* in, int in_count, bigtime_t timeout)
+ {
++	if (dev == NULL || out_count < 0 || in_count < 0
++		|| (out_count > 0 && out == NULL) || (in_count > 0 && in == NULL))
++		return B_BAD_VALUE;
++	if (timeout <= 0)
++		return B_TIMED_OUT;
++
+ 	TRACE("ps2: ps2_dev_command cmd 0x%02x, out-count %d, in-count %d, "
+ 		"dev %s\n", cmd, out_count, in_count, dev->name);
+-	for (int i = 0; i < out_count; i++)
+-		TRACE("ps2: ps2_dev_command tx: 0x%02x\n", out[i]);
+ 
+ 	MutexLocker controllerLocker(gControllerLock);
+ 
++	// One deadline covers all writes, ACKs and reply bytes after acquiring
++	// the controller. Saturate instead of overflowing for infinite timeouts.
++	const bigtime_t start = system_time();
++	const bigtime_t deadline = timeout < B_INFINITE_TIMEOUT - start
++		? start + timeout : B_INFINITE_TIMEOUT;
++
+ 	int32 sem_count;
+ 	status_t res = get_sem_count(dev->result_sem, &sem_count);
+-	if (res == B_OK && sem_count != 0) {
+-		TRACE("ps2: ps2_dev_command: sem_count %" B_PRId32 ", fixing!\n",
+-			sem_count);
+-		if (sem_count > 0)
+-			acquire_sem_etc(dev->result_sem, sem_count, 0, 0);
+-		else
+-			release_sem_etc(dev->result_sem, -sem_count, 0);
++	if (res != B_OK)
++		return res;
++	if (sem_count < 0)
++		return B_BUSY;
++	if (sem_count > 0) {
++		res = acquire_sem_etc(dev->result_sem, sem_count, B_RELATIVE_TIMEOUT, 0);
++		if (res != B_OK)
++			return res;
+ 	}
+ 
+-	dev->result_buf_cnt = in_count;
+-	dev->result_buf_idx = 0;
+-	dev->result_buf = in;
+-
+-	res = B_OK;
+-	for (int i = -1; res == B_OK && i < out_count; i++) {
+-		atomic_and(&dev->flags,
+-			~(PS2_FLAG_ACK | PS2_FLAG_NACK | PS2_FLAG_GETID | PS2_FLAG_RESEND));
+-
+-		if (!(atomic_get(&dev->flags) & PS2_FLAG_KEYB)) {
+-			uint8 prefix_cmd;
+-			if (gActiveMultiplexingEnabled)
+-				prefix_cmd = 0x90 + dev->idx;
+-			else
+-				prefix_cmd = 0xd4;
+-			res = ps2_wait_write();
+-			if (res == B_OK)
+-				ps2_write_ctrl(prefix_cmd);
+-		}
++	{
++		InterruptsSpinLocker locker(gPS2Lock);
++		atomic_and(&dev->flags, ~(PS2_FLAG_CMD | PS2_FLAG_ACK | PS2_FLAG_NACK
++			| PS2_FLAG_GETID | PS2_FLAG_RESEND));
++		dev->result_buf_cnt = 0;
++		dev->result_buf_idx = 0;
++		dev->result_buf = in;
++	}
+ 
+-		res = ps2_wait_write();
+-		if (res == B_OK) {
+-			if (i == -1) {
+-				if (cmd == PS2_CMD_GET_DEVICE_ID)
+-					atomic_or(&dev->flags, PS2_FLAG_CMD | PS2_FLAG_GETID);
+-				else if (cmd == PS2_CMD_RESEND)
+-					atomic_or(&dev->flags, PS2_FLAG_CMD | PS2_FLAG_RESEND);
+-				else
+-					atomic_or(&dev->flags, PS2_FLAG_CMD);
+-				ps2_write_data(cmd);
+-			} else {
+-				ps2_write_data(out[i]);
++	// Only the IRQ and timer paths receive bytes. A thread-level poll cannot
++	// safely call input handlers, and dropping unrelated bytes loses key-ups.
++	// The stack timer must be cancelled outside gPS2Lock before returning.
++	timer commandTimer = {};
++	res = add_timer(&commandTimer, ps2_command_timer, 1000, B_PERIODIC_TIMER);
++	if (res == B_OK) {
++		for (int i = -1; res == B_OK && i < out_count; i++) {
++			if (!(atomic_get(&dev->flags) & PS2_FLAG_KEYB)) {
++				uint8 prefix_cmd = gActiveMultiplexingEnabled
++					? 0x90 + dev->idx : PS2_CTRL_WRITE_AUX;
++				res = ps2_dev_wait_write(deadline);
++				if (res != B_OK)
++					break;
++				ps2_write_ctrl(prefix_cmd);
+ 			}
+-		}
+ 
+-#ifdef TRACE_PS2_DEV
+-		bigtime_t start = system_time();
+-#endif
+-		res = acquire_sem_etc(dev->result_sem, 1, B_RELATIVE_TIMEOUT, timeout);
+-
+-		if (res != B_OK)
+-			atomic_and(&dev->flags, ~PS2_FLAG_CMD);
++			res = ps2_dev_wait_write(deadline);
++			if (res != B_OK)
++				break;
++
++			{
++				// Publish the receive state and send the byte together, so
++				// an IRQ cannot see a partly initialized command or buffer.
++				InterruptsSpinLocker locker(gPS2Lock);
++				atomic_and(&dev->flags, ~(PS2_FLAG_ACK | PS2_FLAG_NACK
++					| PS2_FLAG_GETID | PS2_FLAG_RESEND));
++				uint32 flags = PS2_FLAG_CMD;
++				if (i == -1 && cmd == PS2_CMD_GET_DEVICE_ID)
++					flags |= PS2_FLAG_GETID;
++				else if (i == -1 && cmd == PS2_CMD_RESEND)
++					flags |= PS2_FLAG_RESEND;
++				// Reply data follows the last outgoing byte's ACK.
++				if (i == out_count - 1)
++					dev->result_buf_cnt = in_count;
++				atomic_or(&dev->flags, flags);
++				ps2_write_data(i == -1 ? cmd : out[i]);
++			}
+ 
+-#ifdef TRACE_PS2_DEV
+-		TRACE("ps2: ps2_dev_command wait for ack res 0x%08" B_PRIx32 ", "
+-			"wait-time %" B_PRId64 "\n", res, system_time() - start);
+-#endif
+-		if (atomic_get(&dev->flags) & PS2_FLAG_ACK) {
+-			TRACE("ps2: ps2_dev_command got ACK\n");
++			res = acquire_sem_etc(dev->result_sem, 1, B_ABSOLUTE_TIMEOUT,
++				deadline);
++			if (res == B_OK && (atomic_get(&dev->flags) & PS2_FLAG_NACK))
++				res = B_IO_ERROR;
+ 		}
+ 
+-		if (atomic_get(&dev->flags) & PS2_FLAG_NACK) {
+-			atomic_and(&dev->flags, ~PS2_FLAG_CMD);
+-			res = B_IO_ERROR;
+-			TRACE("ps2: ps2_dev_command got NACK\n");
++		if (res == B_OK && in_count > 0) {
++			res = acquire_sem_etc(dev->result_sem, 1, B_ABSOLUTE_TIMEOUT,
++				deadline);
+ 		}
+ 
+-		if (res != B_OK)
+-			break;
++		// Haiku waits for a timer callback on another CPU to finish. Holding
++		// gPS2Lock here would deadlock that callback.
++		cancel_timer(&commandTimer);
+ 	}
+ 
+-	if (res == B_OK) {
+-		if (in_count == 0) {
+-			atomic_and(&dev->flags, ~PS2_FLAG_CMD);
+-		} else {
+-#ifdef TRACE_PS2_DEV
+-			bigtime_t start = system_time();
+-#endif
+-			res = acquire_sem_etc(dev->result_sem, 1, B_RELATIVE_TIMEOUT,
+-				timeout);
+-
+-			atomic_and(&dev->flags, ~PS2_FLAG_CMD);
+-
+-			if (dev->result_buf_cnt != 0) {
+-				TRACE("ps2: ps2_dev_command error: %d rx bytes not received\n",
+-					dev->result_buf_cnt);
+-				in_count -= dev->result_buf_cnt;
+-				dev->result_buf_cnt = 0;
+-				res = B_IO_ERROR;
+-			}
+-
+-#ifdef TRACE_PS2_DEV
+-			TRACE("ps2: ps2_dev_command wait for input res 0x%08" B_PRIx32 ", "
+-				"wait-time %" B_PRId64 "\n", res, system_time() - start);
+-			for (i = 0; i < in_count; i++)
+-				TRACE("ps2: ps2_dev_command rx: 0x%02x\n", in[i]);
+-#endif
+-		}
++	{
++		// An IRQ can still run after timer cancellation. Clear the command
++		// and its buffer under the receive lock before the caller can reuse
++		// its memory, even when a write failed or the wait timed out.
++		InterruptsSpinLocker locker(gPS2Lock);
++		atomic_and(&dev->flags, ~(PS2_FLAG_CMD | PS2_FLAG_ACK | PS2_FLAG_NACK
++			| PS2_FLAG_GETID | PS2_FLAG_RESEND));
++		if (res == B_OK && dev->result_buf_cnt != 0)
++			res = B_IO_ERROR;
++		dev->result_buf = NULL;
++		dev->result_buf_cnt = 0;
++		dev->result_buf_idx = 0;
+ 	}
+ 
+ 	TRACE("ps2: ps2_dev_command result: %s\n", strerror(res));
+-
+ 	return res;
+ }
+ 
+-
+ status_t
+ ps2_dev_command(ps2_dev* dev, uint8 cmd, const uint8* out, int out_count,
+ 	uint8* in, int in_count)
+ {
+ 	return ps2_dev_command_timeout(dev, cmd, out, out_count, in, in_count,
+ 		4000000);
+ }
+ 
+@@ -527,8 +543,10 @@ ps2_dev_sliced_command(ps2_dev* dev, uint8 cmd)
+ 		return B_ERROR;
+ 
+ 	val = cmd & 3;
+ 	if (ps2_dev_command(dev, PS2_CMD_MOUSE_SET_RES, &val, 1) != B_OK)
+ 		return B_ERROR;
+ 
+ 	return B_OK;
+ }
++
++/* end of ps2_dev.cpp */

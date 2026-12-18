@@ -1,0 +1,227 @@
+diff --git a/src/add-ons/kernel/bus_managers/ps2/ps2_common.cpp b/src/add-ons/kernel/bus_managers/ps2/ps2_common.cpp
+index 32ac369..d1484c6 100644
+--- a/src/add-ons/kernel/bus_managers/ps2/ps2_common.cpp
++++ b/src/add-ons/kernel/bus_managers/ps2/ps2_common.cpp
+@@ -35,16 +35,18 @@
+ 
+ isa_module_info *gIsa = NULL;
+ bool gActiveMultiplexingEnabled = false;
+ bool gSetupComplete = false;
+ mutex gControllerLock;
+ spinlock gPS2Lock = B_SPINLOCK_INITIALIZER;
+ 
+ static bool sIgnoreInterrupts = false;
++static timer sKeyboardTimer;
++static bool sKeyboardTimerInstalled = false;
+ 
+ 
+ static void
+ ps2_ignore_interrupts(bool ignore)
+ {
+ 	// The caller owns gControllerLock. Taking the receive lock also waits for
+ 	// a handler which passed the old ignore flag on another CPU to finish.
+ 	// Release the spinlock before controller waits, which may sleep.
+@@ -374,17 +376,18 @@ ps2_receive_byte(bool keyboardOnly)
+ 	if (sIgnoreInterrupts) {
+ 		TRACE("ps2: ps2_interrupt ignoring, ctrl 0x%02x (%s)\n", ctrl,
+ 			(ctrl & PS2_STATUS_AUX_DATA) ? "aux" : "keyb");
+ 		return B_HANDLED_INTERRUPT;
+ 	}
+ 
+ 	if (keyboardOnly) {
+ 		ps2_dev* keyboard = &ps2_device[PS2_DEVICE_KEYB];
+-		if ((ctrl & PS2_STATUS_AUX_DATA) != 0 || !keyboard->active
++		if (!gSetupComplete || (ctrl & PS2_STATUS_AUX_DATA) != 0
++			|| !keyboard->active
+ 			|| !(atomic_get(&keyboard->flags) & PS2_FLAG_ENABLED))
+ 			return B_UNHANDLED_INTERRUPT;
+ 	}
+ 
+ 	data = ps2_read_data();
+ 
+ 	if ((ctrl & PS2_STATUS_AUX_DATA) != 0) {
+ 		uint8 idx;
+@@ -434,16 +437,38 @@ ps2_command_timer(timer*)
+ 	// keyboard and AUX bytes use exactly the same path as a hardware IRQ.
+ 	return ps2_receive_byte(false);
+ }
+ 
+ 
+ //	#pragma mark - driver interface
+ 
+ 
++static int32
++ps2_keyboard_timer(timer*)
++{
++	// The Terra can leave keyboard bytes in OBF without delivering IRQ1.
++	// Read at most one byte each millisecond, using the same interrupt-context
++	// receiver as IRQ1/IRQ12. Idle AUX traffic remains IRQ-driven; a command
++	// timer also receives AUX bytes so unrelated input cannot hide an ACK.
++	return ps2_receive_byte(true);
++}
++
++
++static void
++ps2_stop_keyboard_timer()
++{
++	if (sKeyboardTimerInstalled) {
++		// Do not hold gPS2Lock: cancel_timer waits for a running callback.
++		cancel_timer(&sKeyboardTimer);
++		sKeyboardTimerInstalled = false;
++	}
++}
++
++
+ status_t
+ ps2_init(void)
+ {
+ 	status_t status;
+ 	module_info* module;
+ 
+ 	TRACE("ps2: init\n");
+ 
+@@ -496,16 +521,22 @@ ps2_init(void)
+ 	}
+ 
+ 	status = ps2_setup_command_byte(true);
+ 	if (status) {
+ 		INFO("ps2: setting up command byte with enabled interrupts failed\n");
+ 		goto err5;
+ 	}
+ 
++	status = add_timer(&sKeyboardTimer, ps2_keyboard_timer, 1000,
++		B_PERIODIC_TIMER);
++	if (status != B_OK)
++		goto err5;
++	sKeyboardTimerInstalled = true;
++
+ 	if (gActiveMultiplexingEnabled) {
+ 		// The multiplexing spec recommends to leave device 0 unconnected because it saves some
+ 		// confusion with the use of the D3 command which appears as if the replied data was
+ 		// coming from device 0. So we enable it only if it really looks like there is a device
+ 		// connected there.
+ 		if (ps2_dev_command_timeout(&ps2_device[PS2_DEVICE_MOUSE],
+ 				PS2_CMD_MOUSE_SET_SCALE11, NULL, 0, NULL, 0, 100000) == B_TIMED_OUT) {
+ 			INFO("ps2: accessing multiplexed mouse port 0 timed out, ignoring it!\n");
+@@ -517,22 +548,27 @@ ps2_init(void)
+ 			ps2_service_notify_device_added(&ps2_device[PS2_DEVICE_MOUSE + idx]);
+ 		}
+ 		ps2_service_notify_device_added(&ps2_device[PS2_DEVICE_KEYB]);
+ 	} else {
+ 		ps2_service_notify_device_added(&ps2_device[PS2_DEVICE_MOUSE]);
+ 		ps2_service_notify_device_added(&ps2_device[PS2_DEVICE_KEYB]);
+ 	}
+ 
+-	gSetupComplete = true;
++	{
++		InterruptsSpinLocker locker(gPS2Lock);
++		gSetupComplete = true;
++	}
++	INFO("ps2: keyboard polling fallback started\n");
+ 
+ 	TRACE("ps2: init done!\n");
+ 	return B_OK;
+ 
+ err5:
++	ps2_stop_keyboard_timer();
+ 	remove_io_interrupt_handler(INT_PS2_MOUSE, &ps2_interrupt, NULL);
+ err4:
+ 	remove_io_interrupt_handler(INT_PS2_KEYBOARD, &ps2_interrupt, NULL);
+ err3:
+ 	ps2_service_exit();
+ err2:
+ 	ps2_dev_exit();
+ err1:
+@@ -542,17 +578,19 @@ err1:
+ 	return B_ERROR;
+ }
+ 
+ 
+ void
+ ps2_uninit(void)
+ {
+ 	TRACE("ps2: uninit\n");
++	ps2_stop_keyboard_timer();
+ 	remove_io_interrupt_handler(INT_PS2_MOUSE,    &ps2_interrupt, NULL);
+ 	remove_io_interrupt_handler(INT_PS2_KEYBOARD, &ps2_interrupt, NULL);
+ 	ps2_service_exit();
+ 	ps2_dev_exit();
++	gSetupComplete = false;
+ 	mutex_destroy(&gControllerLock);
+ 	put_module(B_ISA_MODULE_NAME);
+ }
+ 
+ /* end of ps2_common.cpp */
+diff --git a/src/add-ons/kernel/bus_managers/ps2/ps2_keyboard.cpp b/src/add-ons/kernel/bus_managers/ps2/ps2_keyboard.cpp
+index 779e1cc..1a91774 100644
+--- a/src/add-ons/kernel/bus_managers/ps2/ps2_keyboard.cpp
++++ b/src/add-ons/kernel/bus_managers/ps2/ps2_keyboard.cpp
+@@ -1,16 +1,20 @@
+ /*
+  * Copyright 2004-2010 Haiku, Inc.
+  * Distributed under the terms of the MIT License.
+  *
+  * Authors (in chronological order):
+  *		Stefano Ceccherini (burton666@libero.it)
+  *		Axel Dörfler, axeld@pinc-software.de
+  *		Marcus Overhagen <marcus@overhagen.de>
++ *
++ * File: ps2_keyboard.cpp
++ * Purpose: Decode scan codes and manage keyboard device hooks and buffers.
++ * Controller access and polling scheduling belong to ps2_common.cpp.
+  */
+ 
+ 
+ /*! PS/2 keyboard device driver */
+ 
+ 
+ #include <string.h>
+ 
+@@ -428,22 +432,33 @@ keyboard_open(const char *name, uint32 flags, void **_cookie)
+ 
+ static status_t
+ keyboard_close(void *_cookie)
+ {
+ 	keyboard_cookie *cookie = (keyboard_cookie *)_cookie;
+ 
+ 	TRACE("ps2: keyboard_close enter\n");
+ 
+-	if (atomic_add(&sKeyboardOpenCount, -1) == 1) {
++	MutexLocker locker(sInitializeLock);
++	bool lastReader;
++	{
++		// Drain IRQ and timer handlers before freeing their packet buffer.
++		// The initialize lock also prevents an open from replacing the buffer
++		// while the last close releases it. Allocation stays outside the
++		// receive spinlock.
++		InterruptsSpinLocker receiveLocker(gPS2Lock);
++		lastReader = atomic_add(&sKeyboardOpenCount, -1) == 1;
++		if (lastReader)
++			atomic_and(&ps2_device[PS2_DEVICE_KEYB].flags, ~PS2_FLAG_ENABLED);
++	}
++
++	if (lastReader) {
+ 		delete_packet_buffer(sKeyBuffer);
+ 		delete_sem(sKeyboardSem);
+ 
+-		atomic_and(&ps2_device[PS2_DEVICE_KEYB].flags, ~PS2_FLAG_ENABLED);
+-
+ 		sKeyboardIds[0] = sKeyboardIds[1] = 0;
+ 	}
+ 
+ 	if (cookie->is_reader)
+ 		sHasKeyboardReader = false;
+ 	if (cookie->is_debugger)
+ 		sHasDebugReader = false;
+ 
+@@ -602,8 +617,10 @@ keyboard_ioctl(void *_cookie, uint32 op, void *buffer, size_t length)
+ device_hooks gKeyboardDeviceHooks = {
+ 	keyboard_open,
+ 	keyboard_close,
+ 	keyboard_freecookie,
+ 	keyboard_ioctl,
+ 	keyboard_read,
+ 	keyboard_write,
+ };
++
++/* end of ps2_keyboard.cpp */

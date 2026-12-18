@@ -1,0 +1,65 @@
+# Project: Haiku ChromeOS EC Port
+#
+# Purpose:
+#   Keep local build artifacts and tool output out of source control.
+#
+# Responsibilities:
+#   - Ignore host and VM temporary build output directories
+#   - Ignore produced binaries, packages, logs, and cache files
+#   - Ignore editor/temp artifacts
+#
+# This file intentionally does NOT contain:
+#   - maintained project source exclusions
+#   - repo configuration files
+
+# Generated build trees used by scripts/bootstrap_build.sh and friends.
+/build/
+/out/
+/build_scripts/*/run/
+/build_scripts/*/cache/
+/build_scripts/*/logs/
+/build_scripts/*/packages/
+
+# Local archives and downloaded source trees. Keep the Linux reference index.
+/archive/
+/third_party/upstream/
+/third_party/linux_cros_ec/*
+!/third_party/linux_cros_ec/README.md
+
+# Common generated/binary artifacts.
+*.a
+*.app
+*.bin
+*.dll
+*.exe
+*.hpkg
+*.obj
+*.o
+*.out
+*.so
+*.so.*
+*.d
+*.dSYM
+
+# Packaging/test artifacts.
+*.deb
+*.ddeb
+*.rpm
+*.txz
+
+# Temporary and cache files.
+.ruff_cache/
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+*.cache
+*.dmp
+*.log
+*.tmp
+*~
+*.swp
+*.swo
+*.pid
+
+# End of .gitignore
